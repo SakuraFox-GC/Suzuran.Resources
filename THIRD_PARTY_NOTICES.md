@@ -6,7 +6,9 @@ It does not replace the licences or rights attached to upstream resource data.
 ## Arknights game data
 
 Character, template and stage mappings are extracted from
-[Kengxxiao/ArknightsGameData](https://github.com/Kengxxiao/ArknightsGameData).
+[ArknightsAssets/ArknightsGamedata](https://github.com/ArknightsAssets/ArknightsGamedata),
+using the `cn`, `en`, `jp`, `kr`, and `tw` server directories. Bilibili uses the
+same `cn` mappings.
 The exact source revision is recorded in the resource and manifest
 `sourceCommit` fields. Arknights names and game data originate from Hypergryph
 and their respective rights holders.

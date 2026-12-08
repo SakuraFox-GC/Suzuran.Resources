@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.generate import InvalidSource, build_resources, build_tile_maps, generate, json_bytes, manifest_for, validate_resources
+from tools.generate import SERVERS, InvalidSource, asset_name, build_resources, build_tile_maps, generate, json_bytes, manifest_for, validate_resources
 from tools.validate import validate_bundle
 
 SHA = "a" * 40
@@ -53,7 +53,138 @@ def write_tile_source(root, maps=None):
     (root / "overview.json").write_bytes(json_bytes(overview))
 
 
+def write_server_source(root, server):
+    tables = root / server / "gamedata/excel"
+    tables.mkdir(parents=True)
+    characters, patches, stages = fixture()
+    characters["char_002_amiya"]["name"] = f"Amiya ({server})"
+    stages["stages"]["main_01-07"]["name"] = f"Stage ({server})"
+    if server == "tw":
+        del stages["stages"]["hard_01-07"]
+    for name, data in zip(("character_table", "char_patch_table", "stage_table"), (characters, patches, stages)):
+        (tables / f"{name}.json").write_bytes(json_bytes(data))
+
+
 class GeneratorTests(unittest.TestCase):
+    def test_server_selection_and_bilibili_aliases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for server in SERVERS:
+                write_server_source(root, server)
+            for server in (*SERVERS, "bili", "bilibili", "BILIBILI", "EN"):
+                with self.subTest(server=server):
+                    canonical = "cn" if server.lower() in ("bili", "bilibili") else server.lower()
+                    generate(root, root / "dist", SHA, server=server)
+                    resource_path = root / "dist" / asset_name("resources", server)
+                    resources = json.loads(resource_path.read_bytes())
+                    self.assertEqual(resources["server"], canonical)
+                    self.assertEqual(resources["cards"][0]["name"], f"Amiya ({canonical})")
+                    self.assertNotIn("servers", resources)
+                    validate_bundle(root / "dist", "SakuraFox-GC/Suzuran.Resources")
+                    if server == "cn":
+                        cn_bytes = resource_path.read_bytes()
+                    if canonical == "cn":
+                        self.assertEqual(resource_path.read_bytes(), cn_bytes)
+            self.assertEqual({path.name for path in (root / "dist").iterdir()},
+                             {"resources.json", "manifest.json", "resources-en.json", "manifest-en.json",
+                              "resources-jp.json", "manifest-jp.json", "resources-kr.json", "manifest-kr.json",
+                              "resources-tw.json", "manifest-tw.json"})
+
+    def test_single_server_output_uses_suffixed_manifest_url(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_server_source(root, "en")
+            manifest = generate(root, root / "dist", SHA, server="en")
+            self.assertEqual({path.name for path in (root / "dist").iterdir()},
+                             {"resources-en.json", "manifest-en.json"})
+            self.assertEqual(manifest["resourcesUrl"],
+                             f"https://github.com/SakuraFox-GC/Suzuran.Resources/releases/download/maa-{manifest['sha256']}/resources-en.json")
+            validate_bundle(root / "dist", "SakuraFox-GC/Suzuran.Resources")
+
+    def test_direct_cn_table_and_server_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_server_source(root, "cn")
+            write_server_source(root, "en")
+            cn = generate(root, root / "cn-output", SHA)
+            direct = generate(root / "cn/gamedata/excel", root / "direct-output", SHA, server="bilibili")
+            self.assertEqual(cn, direct)
+            generate(root / "en", root / "en-output", SHA, server="en")
+            validate_bundle(root / "en-output", "SakuraFox-GC/Suzuran.Resources")
+
+    def test_all_servers_keep_localized_mappings_and_share_tiles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for server in SERVERS:
+                write_server_source(root, server)
+            write_tile_source(root / "tiles")
+            for output in ("first", "second"):
+                generate(root, root / output, SHA, all_servers=True,
+                         tile_source_root=root / "tiles", tile_source_commit=TILE_SHA)
+                validate_bundle(root / output, "SakuraFox-GC/Suzuran.Resources")
+            release_versions = set()
+            for server in SERVERS:
+                for kind in ("resources", "manifest"):
+                    filename = asset_name(kind, server)
+                    self.assertEqual((root / "first" / filename).read_bytes(), (root / "second" / filename).read_bytes())
+                resources = json.loads((root / "first" / asset_name("resources", server)).read_bytes())
+                self.assertEqual(resources["server"], server)
+                self.assertEqual(resources["tileMaps"], [tile_fixture()])
+                self.assertEqual(resources["cards"][0]["name"], f"Amiya ({server})")
+                self.assertEqual(len(resources["stages"]), 1 if server == "tw" else 2)
+                manifest = json.loads((root / "first" / asset_name("manifest", server)).read_bytes())
+                release_versions.add(manifest["releaseVersion"])
+                self.assertTrue(manifest["resourcesUrl"].endswith("/" + asset_name("resources", server)))
+            self.assertEqual(len(release_versions), 1)
+
+    def test_other_server_change_updates_release_identity_and_detects_mixed_assets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for server in SERVERS:
+                write_server_source(root, server)
+            first = generate(root, root / "first", SHA, all_servers=True)
+            table = root / "en/gamedata/excel/character_table.json"
+            characters = json.loads(table.read_bytes())
+            characters["char_002_amiya"]["name"] = "changed"
+            table.write_bytes(json_bytes(characters))
+            second = generate(root, root / "second", SHA, all_servers=True)
+            self.assertEqual(first["resourceVersion"], second["resourceVersion"])
+            self.assertNotEqual(first["releaseVersion"], second["releaseVersion"])
+            # Both EN files are valid on their own, but belong to a different release.
+            for kind in ("resources", "manifest"):
+                name = asset_name(kind, "en")
+                (root / "first" / name).write_bytes((root / "second" / name).read_bytes())
+            with self.assertRaisesRegex(InvalidSource, "serverVersions"):
+                validate_bundle(root / "first", "SakuraFox-GC/Suzuran.Resources")
+            (root / "second/resources-tw.json").unlink()
+            with self.assertRaises(OSError):
+                validate_bundle(root / "second", "SakuraFox-GC/Suzuran.Resources")
+
+    def test_server_identity_must_match_filename(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_server_source(root, "en")
+            generate(root, root / "dist", SHA, server="en")
+            resource = root / "dist/resources-en.json"
+            data = json.loads(resource.read_bytes())
+            data["server"] = "cn"
+            resource.write_bytes(json_bytes(data))
+            with self.assertRaisesRegex(InvalidSource, "server does not match"):
+                validate_bundle(root / "dist", "SakuraFox-GC/Suzuran.Resources")
+            data["server"] = "bilibili"
+            with self.assertRaises(InvalidSource):
+                validate_resources(data)
+
+    def test_missing_server_never_falls_back_to_cn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_server_source(root, "cn")
+            for kwargs in ({"server": "en"}, {"all_servers": True}, {"server": "unknown"},
+                           {"all_servers": True, "server": "en"}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(InvalidSource):
+                    generate(root, root / "dist", SHA, **kwargs)
+            self.assertFalse((root / "dist").exists())
+
     def test_preserves_duplicate_names_and_difficulty(self):
         result = build_resources(*fixture(), SHA)
         obstacles = {row["id"] for row in result["cards"] if row["name"] == "障碍物"}

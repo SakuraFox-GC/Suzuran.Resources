@@ -19,10 +19,39 @@ TILE_MAP_FIELDS = ("stageId", "levelId", "width", "height", "view", "heightTypes
 MAX_RESOURCE_BYTES = 32 * 1024 * 1024
 MAX_MAP_DIMENSION = 4096
 MAX_MAP_TILES = 1_048_576
+SERVERS = ("cn", "en", "jp", "kr", "tw")
+TABLE_NAMES = ("character_table", "char_patch_table", "stage_table")
 
 
 class InvalidSource(ValueError):
     """An upstream schema changed or a relation is incomplete."""
+
+
+def normalize_server(server: str) -> str:
+    if not isinstance(server, str):
+        raise InvalidSource("server must be a string")
+    server = server.lower()
+    if server in ("bili", "bilibili"):
+        server = "cn"
+    if server not in SERVERS:
+        raise InvalidSource(f"unsupported server: {server}; expected {', '.join(SERVERS)}")
+    return server
+
+
+def asset_name(kind: str, server: str) -> str:
+    server = normalize_server(server)
+    return f"{kind}{'' if server == 'cn' else '-' + server}.json"
+
+
+def read_tables(source_root: Path, server: str, *, allow_direct: bool = True) -> list[dict]:
+    # An explicitly selected server directory must never fall back to another region.
+    candidates = [source_root / server / "gamedata/excel"]
+    if allow_direct:
+        candidates.extend((source_root / "gamedata/excel", source_root))
+    tables = next((path for path in candidates if (path / "character_table.json").is_file()), None)
+    if tables is None:
+        raise InvalidSource(f"cannot find {server} character_table.json under source root")
+    return [json.loads((tables / f"{name}.json").read_text(encoding="utf-8")) for name in TABLE_NAMES]
 
 
 def object_value(value: Any, context: str) -> dict:
@@ -211,6 +240,8 @@ def validate_resources(value: dict) -> None:
     if type(value.get("schemaVersion")) is not int or value["schemaVersion"] != SCHEMA_VERSION:
         raise InvalidSource("invalid schema version")
     commit_value(value.get("sourceCommit"), "source commit")
+    if "server" in value and value["server"] not in SERVERS:
+        raise InvalidSource("server must be a canonical server ID")
     for kind, key, fields in (("cards", "id", CARD_FIELDS), ("stages", "stageId", STAGE_FIELDS)):
         rows = value.get(kind)
         if not isinstance(rows, list) or not rows:
@@ -238,35 +269,49 @@ def validate_resources(value: dict) -> None:
 
 
 def manifest_for(resources_data: bytes, source_commit: str, repository: str = REPOSITORY,
-                 *, tile_source_commit: str | None = None) -> dict:
+                 *, tile_source_commit: str | None = None, server: str = "cn",
+                 server_versions: dict[str, str] | None = None) -> dict:
+    server = normalize_server(server)
     commit_value(source_commit, "source commit")
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
         raise InvalidSource("repository must have owner/name form")
     if len(resources_data) > MAX_RESOURCE_BYTES:
         raise InvalidSource("resources.json exceeds the 32 MiB download limit")
     digest = hashlib.sha256(resources_data).hexdigest()
+    release_version = digest
+    if server_versions is not None:
+        if (not isinstance(server_versions, dict) or set(server_versions) != set(SERVERS) or
+                any(not isinstance(version, str) or re.fullmatch(r"[0-9a-f]{64}", version) is None
+                    for version in server_versions.values()) or server_versions[server] != digest):
+            raise InvalidSource("serverVersions must contain the exact resource hashes for all servers")
+        # Bind the shared release tag to every server, including changes that
+        # leave the CN resource bytes untouched.
+        release_version = hashlib.sha256(json_bytes(server_versions)).hexdigest()
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
         "resourceVersion": digest,
         "sourceCommit": source_commit,
-        "resourcesUrl": f"https://github.com/{repository}/releases/download/maa-{digest}/resources.json",
+        "resourcesUrl": f"https://github.com/{repository}/releases/download/maa-{release_version}/{asset_name('resources', server)}",
         "sha256": digest,
     }
+    if server != "cn":
+        manifest["server"] = server
+    if server_versions is not None:
+        manifest["serverVersions"] = server_versions
+        manifest["releaseVersion"] = release_version
     if tile_source_commit is not None:
         manifest["tileSourceCommit"] = commit_value(tile_source_commit, "tile source commit")
     return manifest
 
 
 def generate(source_root: Path, output_dir: Path, source_commit: str | None = None, repository: str = REPOSITORY,
-             *, tile_source_root: Path | None = None, tile_source_commit: str | None = None) -> dict:
+             *, tile_source_root: Path | None = None, tile_source_commit: str | None = None,
+             server: str = "cn", all_servers: bool = False) -> dict:
+    server = normalize_server(server)
+    if all_servers and server != "cn":
+        raise InvalidSource("all-server bundles use cn as the default server")
     if source_commit is None:
         source_commit = subprocess.check_output(["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True).strip()
-    # Accept repository root, the zh_CN root, or a directory with the three tables.
-    candidates = (source_root / "zh_CN/gamedata/excel", source_root / "gamedata/excel", source_root)
-    tables = next((path for path in candidates if (path / "character_table.json").is_file()), None)
-    if tables is None:
-        raise InvalidSource("cannot find character_table.json under source root")
-    inputs = [json.loads((tables / f"{name}.json").read_text(encoding="utf-8")) for name in ("character_table", "char_patch_table", "stage_table")]
     tile_maps = None
     if tile_source_root is not None:
         if tile_source_commit is None:
@@ -274,13 +319,21 @@ def generate(source_root: Path, output_dir: Path, source_commit: str | None = No
         tile_maps = build_tile_maps(tile_source_root)
     elif tile_source_commit is not None:
         raise InvalidSource("tile source commit requires a tile source root")
-    resources = build_resources(*inputs, source_commit, tile_maps=tile_maps, tile_source_commit=tile_source_commit)
-    resources_data = json_bytes(resources)
-    manifest = manifest_for(resources_data, source_commit, repository, tile_source_commit=tile_source_commit)
+    payloads = {}
+    for region in SERVERS if all_servers else (server,):
+        resources = build_resources(*read_tables(source_root, region, allow_direct=not all_servers), source_commit,
+                                    tile_maps=tile_maps, tile_source_commit=tile_source_commit)
+        resources["server"] = region
+        validate_resources(resources)
+        payloads[region] = json_bytes(resources)
+    versions = {region: hashlib.sha256(data).hexdigest() for region, data in payloads.items()} if all_servers else None
+    manifests = {region: manifest_for(data, source_commit, repository, tile_source_commit=tile_source_commit,
+                                     server=region, server_versions=versions) for region, data in payloads.items()}
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "resources.json").write_bytes(resources_data)
-    (output_dir / "manifest.json").write_bytes(json_bytes(manifest))
-    return manifest
+    for region, data in payloads.items():
+        (output_dir / asset_name("resources", region)).write_bytes(data)
+        (output_dir / asset_name("manifest", region)).write_bytes(json_bytes(manifests[region]))
+    return manifests[server]
 
 
 def main() -> None:
@@ -291,10 +344,13 @@ def main() -> None:
     parser.add_argument("--tile-source-root", type=Path, help="optional pinned MaaResource checkout or tile resource directory")
     parser.add_argument("--tile-source-commit", help="full MaaResource SHA; by default read from tile checkout HEAD")
     parser.add_argument("--repository", default=REPOSITORY)
+    parser.add_argument("--server", default="cn", help="cn (also bili/bilibili), en, jp, kr, or tw; default: cn")
+    parser.add_argument("--all-servers", action="store_true", help="generate separate suffixed assets for all servers (CN has no suffix)")
     args = parser.parse_args()
     try:
         manifest = generate(args.source_root, args.output_dir, args.source_commit, args.repository,
-                            tile_source_root=args.tile_source_root, tile_source_commit=args.tile_source_commit)
+                            tile_source_root=args.tile_source_root, tile_source_commit=args.tile_source_commit,
+                            server=args.server, all_servers=args.all_servers)
     except (InvalidSource, OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"generation failed: {exc}\n")
     print(f"Generated {args.output_dir} from {manifest['sourceCommit']} (SHA-256 {manifest['sha256']})")
